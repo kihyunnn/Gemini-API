@@ -7,7 +7,7 @@ import secrets
 import uuid
 from asyncio import Task
 from pathlib import Path
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Literal, Optional, Protocol
 
 import orjson as json
 from curl_cffi.requests import AsyncSession, Cookies, Response
@@ -68,6 +68,15 @@ from .utils import (
 )
 
 
+BeforeSubmit = Callable[[], Awaitable[None]]
+
+
+class RawResponseSink(Protocol):
+    def __call__(
+        self, data: bytes, *, terminal: bool, protocol_complete: bool
+    ) -> None: ...
+
+
 class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
     """
     Async requests client interface for gemini.google.com.
@@ -112,6 +121,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         "watchdog_timeout",
         "verbose",
         "_running",
+        "_file_only_auth",
         "_cookies",
         "_reqid",
         "_model_registry",
@@ -147,6 +157,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self.watchdog_timeout: float = 120  # seconds before declaring a zombie stream
         self.verbose: bool = False
         self._running: bool = False
+        self._file_only_auth: bool = False
         self._cookies = Cookies()
         self._reqid: int = random.randint(10000, 99999)
         self._model_registry: dict[str, AvailableModel] = {}
@@ -192,6 +203,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         refresh_interval: float = 600,
         watchdog_timeout: float = 120,
         verbose: bool = False,
+        auth_mode: Literal["legacy", "file-only"] = "legacy",
     ) -> None:
         """
         Get SNlM0e value as access token. Without this token posting will fail with 400 bad request.
@@ -215,6 +227,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             client will retry automatically after this duration.
         verbose: `bool`, optional
             If `True`, will print more infomation in logs.
+        auth_mode: `str`, optional
+            Set to `"file-only"` to disable browser/cache discovery, rotation, background refresh, and persistence.
         """
 
         async with self._lock:
@@ -222,6 +236,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 return
 
             try:
+                self._file_only_auth = auth_mode == "file-only"
+                if self._file_only_auth and (auto_close or auto_refresh):
+                    raise ValueError(
+                        "file-only authentication requires auto_close=False and auto_refresh=False"
+                    )
                 self.verbose = verbose
                 self.watchdog_timeout = watchdog_timeout
                 (
@@ -236,6 +255,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     proxy=self.proxy,
                     verbose=self.verbose,
                     verify=self.kwargs.get("verify", True),
+                    file_only=self._file_only_auth,
                 )
 
                 session.timeout = timeout
@@ -300,10 +320,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             await self.client.close()
             self.client = None
 
-        try:
-            save_cookies(self._cookies, self.verbose)
-        except OSError as e:
-            logger.warning(f"Failed to save cookies to cache file: {e}")
+        if not self._file_only_auth:
+            try:
+                save_cookies(self._cookies, self.verbose)
+            except OSError as e:
+                logger.warning(f"Failed to save cookies to cache file: {e}")
 
     async def reset_close_task(self) -> None:
         """
@@ -320,6 +341,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         """
         Start the background task to automatically refresh cookies.
         """
+
+        if self._file_only_auth:
+            raise RuntimeError("cookie rotation is disabled in file-only authentication mode")
 
         if self.refresh_interval < 60:
             self.refresh_interval = 60
@@ -543,6 +567,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         chat: Optional["ChatSession"] = None,
         temporary: bool = False,
         deep_research: bool = False,
+        tool: "GenerationTool | None" = None,
+        strict_transport: bool = False,
+        before_submit: BeforeSubmit | None = None,
+        raw_response_sink: RawResponseSink | None = None,
         **kwargs,
     ) -> ModelOutput:
         """
@@ -568,6 +596,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             If set to `True`, the ongoing conversation will not show up in Gemini history.
         deep_research: `bool`, optional
             If set to `True`, will enable deep research mode and start creating a deep research plan.
+        tool: `GenerationTool`, optional
+            Route the request to a specialized generation backend.
+            Use `GenerationTool.VIDEO` for Veo video generation or `GenerationTool.MUSIC` for Lyria music generation.
+            When set, injects the appropriate routing values into the internal request payload.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -633,6 +665,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 temporary=temporary,
                 session_state=session_state,
                 deep_research=deep_research,
+                tool=tool,
+                strict_transport=strict_transport,
+                before_submit=before_submit,
+                raw_response_sink=raw_response_sink,
+                current_retry=0 if strict_transport else None,
                 **kwargs,
             ):
                 pass
@@ -770,6 +807,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         temporary: bool = False,
         session_state: dict[str, Any] | None = None,
         deep_research: bool = False,
+        tool: "GenerationTool | None" = None,
+        strict_transport: bool = False,
+        before_submit: BeforeSubmit | None = None,
+        raw_response_sink: RawResponseSink | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """
@@ -818,6 +859,14 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         has_generated_text = False
         sleep_time = 10
+        post_started = False
+        terminal_sent = False
+
+        def emit_terminal(*, protocol_complete: bool) -> None:
+            nonlocal terminal_sent
+            if post_started and not terminal_sent and raw_response_sink is not None:
+                raw_response_sink(b"", True, protocol_complete)
+                terminal_sent = True
 
         message_content = [
             prompt,
@@ -859,6 +908,20 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     inner_req_list[TEMPORARY_CHAT_FLAG_INDEX] = 1
                 if deep_research:
                     inner_req_list[49] = 1
+                if tool is not None:
+                    from .constants import (
+                        TOOL_FLAG_INDEX,
+                        TOOL_LIST_MIN_LEN,
+                        TOOL_MODE_INDEX,
+                        _TOOL_FLAG_VALUES,
+                    )
+
+                    while len(inner_req_list) < TOOL_LIST_MIN_LEN:
+                        inner_req_list.append(None)
+                    inner_req_list[TOOL_MODE_INDEX] = int(tool)
+                    inner_req_list[TOOL_FLAG_INDEX] = _TOOL_FLAG_VALUES.get(
+                        int(tool), 1
+                    )
                 inner_req_list[53] = 0
                 if deep_research:
                     inner_req_list[54] = [[[[[1]]]]]
@@ -887,6 +950,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     ).decode("utf-8"),
                 }
 
+                if before_submit is not None:
+                    await before_submit()
+                post_started = True
                 async with self.client.stream(
                     "POST",
                     Endpoint.GENERATE,
@@ -1197,14 +1263,17 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     chunk_iterator = response.aiter_content().__aiter__()
                     while True:
                         try:
-                            stall_threshold = (
-                                self.timeout
-                                if (is_thinking or is_queueing)
-                                else min(self.timeout, self.watchdog_timeout)
-                            )
-                            chunk = await asyncio.wait_for(
-                                chunk_iterator.__anext__(), timeout=stall_threshold + 5
-                            )
+                            if strict_transport:
+                                chunk = await chunk_iterator.__anext__()
+                            else:
+                                stall_threshold = (
+                                    self.timeout
+                                    if (is_thinking or is_queueing)
+                                    else min(self.timeout, self.watchdog_timeout)
+                                )
+                                chunk = await asyncio.wait_for(
+                                    chunk_iterator.__anext__(), timeout=stall_threshold + 5
+                                )
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
@@ -1214,6 +1283,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             await self.close()
                             break
 
+                        if raw_response_sink is not None:
+                            raw_response_sink(
+                                chunk, terminal=False, protocol_complete=False
+                            )
                         decoded_chunk = decoder.decode(chunk, final=False)
                         buffer += decoded_chunk
                         _raw_response += decoded_chunk
@@ -1259,8 +1332,15 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             has_generated_text = True
                             yield out
 
+                    emit_terminal(
+                        protocol_complete=is_completed
+                        and not is_thinking
+                        and not is_queueing
+                    )
                     if not is_completed or is_thinking or is_queueing:
-                        if (
+                        if strict_transport:
+                            raise APIError("Strict transport ended before protocol completion.")
+                        elif (
                             cid and is_final_chunk
                         ):  # The conversation can only be recovered if Gemini has saved the context.
                             logger.debug(
@@ -1354,11 +1434,13 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 break
 
             except ReadTimeout:
+                emit_terminal(protocol_complete=False)
                 raise TimeoutError(
                     "The request timed out while waiting for Gemini to respond. This often happens with very long prompts "
                     "or complex file analysis. Try increasing the 'timeout' value when initializing GeminiClient."
                 )
             except (UsageLimitExceeded, GeminiError, APIError):
+                emit_terminal(protocol_complete=False)
                 if not has_generated_text and chat and chat_backup:
                     chat.metadata = chat_backup["metadata"]
                     chat.cid = chat_backup["cid"]
@@ -1366,6 +1448,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     chat.rcid = chat_backup["rcid"]
                 raise
             except Exception as e:
+                emit_terminal(protocol_complete=False)
                 if not has_generated_text and chat and chat_backup:
                     chat.metadata = chat_backup["metadata"]
                     chat.cid = chat_backup["cid"]
@@ -1468,21 +1551,24 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         # Video handling
         generated_videos = []
-        video_info = get_nested_value(candidate_data, [12, 59, 0, 0, 0], [])
-        if video_info:
-            urls = get_nested_value(video_info, [0, 7], [])
-            if len(urls) >= 2:
-                generated_videos.append(
-                    GeneratedVideo(
-                        url=urls[1],
-                        thumbnail=urls[0],
-                        cid=cid,
-                        rid=rid,
-                        rcid=rcid,
-                        client_ref=self,
-                        proxy=self.proxy,
-                    )
+        video_urls = get_nested_value(
+            candidate_data, [12, 8, "60", 0, 0, 0, 0, 7], []
+        )
+        if not video_urls:
+            video_info = get_nested_value(candidate_data, [12, 59, 0, 0, 0], [])
+            video_urls = get_nested_value(video_info, [0, 7], [])
+        if isinstance(video_urls, list) and len(video_urls) >= 2:
+            generated_videos.append(
+                GeneratedVideo(
+                    url=video_urls[1],
+                    thumbnail=video_urls[0],
+                    cid=cid,
+                    rid=rid,
+                    rcid=rcid,
+                    client_ref=self,
+                    proxy=self.proxy,
                 )
+            )
 
         # Media (Music) handling
         generated_media = []

@@ -274,6 +274,25 @@ class AccountStatus(IntEnum):
             return cls.ACCOUNT_REJECTED
 
 
+class GenerationTool(IntEnum):
+    """
+    Tool routing values for specialized generation modes.
+    """
+
+    VIDEO = 11
+    MUSIC = 21
+
+
+TOOL_MODE_INDEX = 49
+TOOL_FLAG_INDEX = 79
+TOOL_LIST_MIN_LEN = 80
+
+_TOOL_FLAG_VALUES: dict[int, int] = {
+    GenerationTool.VIDEO: 3,
+    GenerationTool.MUSIC: 1,
+}
+
+
 class ErrorCode(IntEnum):
     """
     Known error codes returned from server.

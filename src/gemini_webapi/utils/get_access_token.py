@@ -41,6 +41,7 @@ async def get_access_token(
     proxy: str | None = None,
     verbose: bool = False,
     verify: bool = True,
+    file_only: bool = False,
 ) -> tuple[str | None, str | None, str | None, str | None, str | None, AsyncSession]:
     """
     Send a get request to gemini.google.com for each group of available cookies and return
@@ -59,6 +60,8 @@ async def get_access_token(
         If True, log more details.
     verify: `bool`, optional
         Whether to verify SSL certificates.
+    file_only: `bool`, optional
+        If `True`, use only the supplied cookie map and ignore cache/browser sources.
 
     Returns
     -------
@@ -104,7 +107,7 @@ async def get_access_token(
     if base_psid:
         jar = Cookies()
         jar.set("__Secure-1PSID", base_psid, domain=".google.com")
-        cache_file = _get_cookies_cache_path(jar)
+        cache_file = None if file_only else _get_cookies_cache_path(jar)
 
         if cache_file and cache_file.is_file():
             content = cache_file.read_text().strip()
@@ -149,7 +152,7 @@ async def get_access_token(
         elif verbose:
             logger.debug("Skipping loading cached cookies. Cache file not found.")
 
-    if not base_psid:
+    if not base_psid and not file_only:
         cache_files = list(_get_cookie_cache_dir().glob(".cached_cookies_*.json"))
         if cache_files:
             cache_file = max(cache_files, key=lambda p: p.stat().st_mtime)
@@ -207,8 +210,10 @@ async def get_access_token(
 
     # Phase 3: Browser Cookies
     try:
-        browser_cookies = load_browser_cookies(
-            domain_name="google.com", verbose=verbose
+        browser_cookies = (
+            {}
+            if file_only
+            else load_browser_cookies(domain_name="google.com", verbose=verbose)
         )
         if browser_cookies:
             for browser, cookie_list in browser_cookies.items():
