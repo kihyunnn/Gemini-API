@@ -1,3 +1,5 @@
+from typing import NamedTuple
+
 import orjson as json
 
 from ..constants import GRPC
@@ -10,6 +12,13 @@ from ..types import (
     RPCData,
 )
 from ..utils import extract_json_from_response, get_nested_value, logger
+
+
+class RetrievalChatPage(NamedTuple):
+    """One validated LIST_CHATS page with private IDs and an opaque cursor."""
+
+    chat_ids: tuple[str, ...]
+    next_cursor: str | None
 
 
 class ChatMixin:
@@ -89,38 +98,66 @@ class ChatMixin:
 
         self._recent_chats = recent_chats
 
-    async def list_video_retrieval_chat_ids(
-        self, *, limit: int = 20
-    ) -> tuple[str, ...]:
-        """Issue bounded LIST_CHATS and expose conversation identifiers only."""
-        if limit < 1 or limit > 100:
-            raise ValueError("retrieval list limit is invalid")
-        payloads = (
-            [limit, None, [1, None, 1]],
-            [limit, None, [0, None, 1]],
+    async def list_video_retrieval_chat_page(
+        self,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+        category: int = 1,
+    ) -> RetrievalChatPage:
+        """Issue one exact LIST_CHATS page and validate its observed wire shape."""
+        if limit < 1 or limit > 100 or category not in (0, 1):
+            raise ValueError("retrieval list input is invalid")
+        if cursor is not None and (
+            not isinstance(cursor, str) or not cursor or len(cursor) > 4096
+        ):
+            raise ValueError("retrieval list cursor is invalid")
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.LIST_CHATS,
+                    payload=str(
+                        json.dumps([limit, cursor, [category, None, 1]]),
+                        "utf-8",
+                    ),
+                )
+            ]
         )
-        found: list[str] = []
-        for payload_value in payloads:
-            response = await self._batch_execute(
-                [
-                    RPCData(
-                        rpcid=GRPC.LIST_CHATS,
-                        payload=str(json.dumps(payload_value), "utf-8"),
-                    )
-                ]
-            )
-            for part in extract_json_from_response(response.text):
-                part_body_str = get_nested_value(part, [2])
-                if not part_body_str:
-                    continue
-                part_body = json.loads(part_body_str)
-                for chat_data in get_nested_value(part_body, [2], []):
-                    cid = get_nested_value(chat_data, [0], "")
-                    if cid and cid not in found:
-                        found.append(cid)
-                        if len(found) == limit:
-                            return tuple(found)
-        return tuple(found)
+        bodies: list[object] = []
+        for part in extract_json_from_response(response.text):
+            part_body_str = get_nested_value(part, [2])
+            if part_body_str is None:
+                continue
+            if not isinstance(part_body_str, str):
+                raise ValueError("retrieval list response is malformed")
+            try:
+                bodies.append(json.loads(part_body_str))
+            except json.JSONDecodeError as error:
+                raise ValueError("retrieval list response is malformed") from error
+        if len(bodies) != 1:
+            raise ValueError("retrieval list response is malformed")
+        body = bodies[0]
+        if not isinstance(body, list) or len(body) != 3:
+            raise ValueError("retrieval list response is malformed")
+        next_cursor = body[1]
+        if next_cursor is not None and (
+            not isinstance(next_cursor, str)
+            or not next_cursor
+            or len(next_cursor) > 4096
+        ):
+            raise ValueError("retrieval list response cursor is malformed")
+        records = body[2]
+        if not isinstance(records, list):
+            raise ValueError("retrieval list records are malformed")
+        chat_ids: list[str] = []
+        for record in records:
+            if not isinstance(record, list) or len(record) != 22:
+                raise ValueError("retrieval list record is malformed")
+            cid = record[0]
+            if not isinstance(cid, str) or not cid or len(cid) > 512:
+                raise ValueError("retrieval list record is malformed")
+            chat_ids.append(cid)
+        return RetrievalChatPage(tuple(chat_ids), next_cursor)
 
     async def read_video_retrieval_candidates(
         self, cid: str, *, limit: int = 20
