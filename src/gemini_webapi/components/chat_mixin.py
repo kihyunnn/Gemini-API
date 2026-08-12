@@ -137,6 +137,8 @@ class ChatMixin:
         if len(bodies) != 1:
             raise ValueError("retrieval list response is malformed")
         body = bodies[0]
+        if body == []:
+            return RetrievalChatPage((), None)
         if not isinstance(body, list) or len(body) != 3:
             raise ValueError("retrieval list response is malformed")
         next_cursor = body[1]
