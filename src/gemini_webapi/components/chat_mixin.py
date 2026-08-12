@@ -89,6 +89,77 @@ class ChatMixin:
 
         self._recent_chats = recent_chats
 
+    async def list_video_retrieval_chat_ids(
+        self, *, limit: int = 20
+    ) -> tuple[str, ...]:
+        """Issue bounded LIST_CHATS and expose conversation identifiers only."""
+        if limit < 1 or limit > 100:
+            raise ValueError("retrieval list limit is invalid")
+        payloads = (
+            [limit, None, [1, None, 1]],
+            [limit, None, [0, None, 1]],
+        )
+        found: list[str] = []
+        for payload_value in payloads:
+            response = await self._batch_execute(
+                [
+                    RPCData(
+                        rpcid=GRPC.LIST_CHATS,
+                        payload=str(json.dumps(payload_value), "utf-8"),
+                    )
+                ]
+            )
+            for part in extract_json_from_response(response.text):
+                part_body_str = get_nested_value(part, [2])
+                if not part_body_str:
+                    continue
+                part_body = json.loads(part_body_str)
+                for chat_data in get_nested_value(part_body, [2], []):
+                    cid = get_nested_value(chat_data, [0], "")
+                    if cid and cid not in found:
+                        found.append(cid)
+                        if len(found) == limit:
+                            return tuple(found)
+        return tuple(found)
+
+    async def read_video_retrieval_candidates(
+        self, cid: str, *, limit: int = 20
+    ) -> tuple[tuple[str, bool, str | None], ...]:
+        """Issue one READ_CHAT and retain exact reply/completion/VIDEO structure."""
+        if not cid or limit < 1 or limit > 100:
+            raise ValueError("retrieval read input is invalid")
+        response = await self._batch_execute(
+            [
+                RPCData(
+                    rpcid=GRPC.READ_CHAT,
+                    payload=str(
+                        json.dumps([cid, limit, None, 1, [1], [4], None, 1]),
+                        "utf-8",
+                    ),
+                )
+            ]
+        )
+        found: list[tuple[str, bool, str | None]] = []
+        for part in extract_json_from_response(response.text):
+            part_body_str = get_nested_value(part, [2])
+            if not part_body_str:
+                continue
+            turns = get_nested_value(json.loads(part_body_str), [0], [])
+            for turn in turns:
+                rid = get_nested_value(turn, [0, 1], "")
+                for candidate_data in get_nested_value(turn, [3, 0], []):
+                    rcid = get_nested_value(candidate_data, [0], "")
+                    if not rid or not rcid:
+                        continue
+                    completed = get_nested_value(candidate_data, [8, 0]) == 2
+                    parsed = self._parse_candidate(candidate_data, cid, rid, rcid)
+                    videos = parsed[4]
+                    video_url = (
+                        videos[0].url if completed and len(videos) == 1 else None
+                    )
+                    found.append((rid, completed, video_url))
+        return tuple(found)
+
     def list_chats(self) -> list[ChatInfo] | None:
         """
         List all conversations.
