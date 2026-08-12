@@ -11,7 +11,12 @@ from ..types import (
     ModelOutput,
     RPCData,
 )
-from ..utils import extract_json_from_response, get_nested_value, logger
+from ..utils import (
+    extract_json_from_response,
+    get_nested_value,
+    logger,
+    parse_response_by_frame,
+)
 
 
 class RetrievalChatPage(NamedTuple):
@@ -123,15 +128,25 @@ class ChatMixin:
                 )
             ]
         )
+        content = response.text
+        if not isinstance(content, str) or not content.startswith(")]}'"):
+            raise ValueError("retrieval list response is malformed")
+        parts, trailing = parse_response_by_frame(content[4:].lstrip())
+        if not parts or trailing.strip():
+            raise ValueError("retrieval list response is malformed")
         bodies: list[object] = []
-        for part in extract_json_from_response(response.text):
-            part_body_str = get_nested_value(part, [2])
-            if part_body_str is None:
+        for part in parts:
+            if (
+                not isinstance(part, list)
+                or len(part) < 2
+                or part[0] != "wrb.fr"
+                or part[1] != GRPC.LIST_CHATS
+            ):
                 continue
-            if not isinstance(part_body_str, str):
+            if len(part) != 7 or not isinstance(part[2], str):
                 raise ValueError("retrieval list response is malformed")
             try:
-                bodies.append(json.loads(part_body_str))
+                bodies.append(json.loads(part[2]))
             except json.JSONDecodeError as error:
                 raise ValueError("retrieval list response is malformed") from error
         if len(bodies) != 1:
