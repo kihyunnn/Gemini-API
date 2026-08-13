@@ -598,8 +598,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             If set to `True`, will enable deep research mode and start creating a deep research plan.
         tool: `GenerationTool`, optional
             Route the request to a specialized generation backend.
-            Use `GenerationTool.VIDEO` for Veo video generation or `GenerationTool.MUSIC` for Lyria music generation.
-            When set, injects the appropriate routing values into the internal request payload.
+            Use `GenerationTool.VIDEO` for Veo video generation.
+            When set, injects the wire-proven VIDEO projection into the internal request payload.
         kwargs: `dict`, optional
             Additional arguments which will be passed to the post request.
             Refer to `curl_cffi.requests.AsyncSession.request` for more information.
@@ -886,7 +886,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         while True:
             try:
-                inner_req_list: list[Any] = [None] * 69
+                # Keep the upstream common constructor while matching the modern
+                # StreamGenerate request width observed on the browser wire.
+                from .constants import STREAM_GENERATE_REQUEST_LENGTH
+
+                inner_req_list: list[Any] = [None] * STREAM_GENERATE_REQUEST_LENGTH
                 inner_req_list[0] = message_content
                 inner_req_list[1] = [self.language]
                 inner_req_list[2] = chat.metadata if chat else DEFAULT_METADATA
@@ -909,20 +913,12 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 if deep_research:
                     inner_req_list[49] = 1
                 if tool is not None:
-                    from .constants import (
-                        TOOL_FLAG_INDEX,
-                        TOOL_LIST_MIN_LEN,
-                        TOOL_MODE_INDEX,
-                        _TOOL_FLAG_VALUES,
-                    )
+                    from .constants import VIDEO_REQUEST_PROJECTION
 
-                    while len(inner_req_list) < TOOL_LIST_MIN_LEN:
-                        inner_req_list.append(None)
-                    inner_req_list[TOOL_MODE_INDEX] = int(tool)
-                    inner_req_list[TOOL_FLAG_INDEX] = _TOOL_FLAG_VALUES.get(
-                        int(tool), 1
-                    )
+                    for index, value in VIDEO_REQUEST_PROJECTION.items():
+                        inner_req_list[index] = int(value)
                 inner_req_list[53] = 0
+                inner_req_list[54] = []
                 if deep_research:
                     inner_req_list[54] = [[[[[1]]]]]
                     inner_req_list[55] = [[1]]

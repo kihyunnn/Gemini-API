@@ -276,20 +276,22 @@ class AccountStatus(IntEnum):
 
 class GenerationTool(IntEnum):
     """
-    Tool routing values for specialized generation modes.
+    Wire-proven specialized generation modes.
     """
 
     VIDEO = 11
-    MUSIC = 21
 
 
+STREAM_GENERATE_REQUEST_LENGTH = 97
 TOOL_MODE_INDEX = 49
-TOOL_FLAG_INDEX = 79
-TOOL_LIST_MIN_LEN = 80
-
-_TOOL_FLAG_VALUES: dict[int, int] = {
-    GenerationTool.VIDEO: 3,
-    GenerationTool.MUSIC: 1,
+MODE_CATEGORY_INDEX = 79
+MODE_CATEGORY_FAST = 1
+VIDEO_REQUEST_PROJECTION = {
+    TOOL_MODE_INDEX: GenerationTool.VIDEO,
+    MODE_CATEGORY_INDEX: MODE_CATEGORY_FAST,
+    80: 1,
+    91: 0,
+    96: 0,
 }
 
 
